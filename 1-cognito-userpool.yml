@@ -1,0 +1,336 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: Cognito User Pool for WebAPI Authentication (SPA & Mobile App)
+
+Parameters:
+  CognitoCallbackURLs:
+    Type: CommaDelimitedList
+    Description: 認証後のコールバック URL (カンマ区切りで複数指定可能)
+    Default: "http://localhost:3000/auth/callback,https://bff1.example.com/auth/callback"
+  CognitoLogoutURLs:
+    Type: CommaDelimitedList
+    Description: ログアウト後のリダイレクト URL (カンマ区切りで複数指定可能)
+    Default: "http://localhost:3000,https://app1.example.com"
+  CognitoCustomDomain:
+    Type: String
+    Description: Cognito 用カスタムドメイン (空の場合は、Cognito 既定ドメインにプレフィックスを追加して使用)
+    Default: "auth1.example.com"
+  CognitoAcmCertificateArn:
+    Type: String
+    Description: Cognito カスタムドメイン用 ACM 証明書 ARN (us-east-1 で発行されたもの)
+    Default: "arn:aws:acm:us-east-1:xxxxxxxxxxxx:certificate/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+  CognitoDomainPrefix:
+    Type: String
+    Description: Cognito 用カスタムドメインが指定されない場合のドメインプレフィックス (xxxxxxxx.auth.<RegionName>.amazoncognito.com の xxxxxxxx)
+    Default: "auth1-example"
+
+  SesSourceArn:
+    Type: String
+    Description: SES の検証済み ID の ARN (空の場合は Cognito デフォルトメールを使用)
+    Default: ""
+  SesFromAddress:
+    Type: String
+    Description: SES 使用時の メール送信元アドレス (例 noreply@example.com)
+    Default: ""
+  SesReplyToAddress:
+    Type: String
+    Description: SES 使用時の 返信先メールアドレス (例 support@example.com)
+    Default: ""
+
+Conditions:
+  HasCognitoCustomDomain: !Not [!Equals [!Ref CognitoCustomDomain, ""]]
+  HasSes: !Not [!Equals [!Ref SesSourceArn, ""]]
+
+Resources:
+  # ============================================
+  # Cognito User Pool
+  # ============================================
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-user-pool"
+      # 削除保護
+      DeletionProtection: INACTIVE    # ACTIVE | INACTIVE
+      ## サインイン設定（メールアドレスでログイン）
+      #UsernameAttributes:
+      #  - email
+      # サインイン設定（username ベース、email をエイリアスとして使用可能）
+      # UsernameAttributes を指定しない = username でサインアップ
+      AliasAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      # ユーザー名の大文字小文字を区別するか(しない)
+      UsernameConfiguration:
+        CaseSensitive: false
+      # パスワードポリシー
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 7
+      # MFA設定（任意）
+      MfaConfiguration: OPTIONAL
+      EnabledMfas:
+        - SOFTWARE_TOKEN_MFA
+      # ユーザー属性スキーマ
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+      #  - Name: name
+      #    AttributeDataType: String
+      #    Required: true
+      #    Mutable: true
+      # アカウント復旧設定
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      # メール設定
+      EmailConfiguration: !If
+        - HasSes
+        - EmailSendingAccount: DEVELOPER
+          SourceArn: !Ref SesSourceArn
+          From: !Ref SesFromAddress
+          ReplyToEmailAddress: !Ref SesReplyToAddress
+        - EmailSendingAccount: COGNITO_DEFAULT
+      # メッセージテンプレート
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: !If
+          - HasCognitoCustomDomain
+          - !Sub "${CognitoCustomDomain} - 認証コード"
+          - !Sub "${CognitoDomainPrefix} - 認証コード"
+        EmailMessage: "認証コードは {####} です。"
+      # ユーザー属性の変更時に検証を要求
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate:
+          - email
+      # タグ設定
+      UserPoolTags:
+        StackName: !Ref AWS::StackName
+
+  # ============================================
+  # User Pool Domain（Hosted UI用）
+  # ============================================
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref UserPool
+      ManagedLoginVersion: 2
+      Domain: !If
+        - HasCognitoCustomDomain
+        - !Ref CognitoCustomDomain
+        - !Sub "${CognitoDomainPrefix}"
+      CustomDomainConfig: !If
+        - HasCognitoCustomDomain
+        - CertificateArn: !Ref CognitoAcmCertificateArn
+        - !Ref AWS::NoValue
+
+  # ============================================
+  # Resource Server（API スコープ定義）
+  # ============================================
+#  ResourceServer:
+#    Type: AWS::Cognito::UserPoolResourceServer
+#    Properties:
+#      UserPoolId: !Ref UserPool
+#      Name: !Sub "${AWS::StackName} API"
+#      Identifier: "common-api"
+#      Scopes:
+#        - ScopeName: read
+#          ScopeDescription: API読み取りアクセス
+#        - ScopeName: write
+#          ScopeDescription: API書き込みアクセス
+
+  # ================================================
+  # App Client - BFF 用（PKCE 認証フロー）
+  # ================================================
+  UserPoolClientBFF:
+    Type: AWS::Cognito::UserPoolClient
+#    DependsOn: ResourceServer
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub "${AWS::StackName}-bff-client"
+      # パブリッククライアントではなく、機密クライアントとしてクライアントシークレットを持たせる
+      # Cognito 内にシークレットが生成されるため、下記コマンドでシークレットを表示させられる：
+      # aws cognito-idp describe-user-pool-client --user-pool-id <UserPoolId> --client-id <ClientId> --query 'UserPoolClient.ClientSecret' --output text
+      GenerateSecret: true
+      # 認証フロー
+      ExplicitAuthFlows:
+        - ALLOW_REFRESH_TOKEN_AUTH
+        #- ALLOW_USER_SRP_AUTH    ## Amplify SDK や AWS SDK で直接 Cognito API（InitiateAuth / SRP）を叩いてアプリ内にカスタムログイン画面を作る場合にのみ必要。モバイルアプリでもシステムブラウザを使って Hosted UI を使用する場合は不要
+      # OAuth 設定
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+      # カスタムスキーム
+      CallbackURLs: !Ref CognitoCallbackURLs
+      LogoutURLs: !Ref CognitoLogoutURLs
+      # サポートするIDプロバイダー
+      SupportedIdentityProviders:
+        - COGNITO
+      # トークン有効期限
+      AccessTokenValidity: 1        # 1時間
+      IdTokenValidity: 1            # 1時間
+      RefreshTokenValidity: 30      # 30日
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+      # トークン取り消し有効化
+      EnableTokenRevocation: true
+      # CSRF 対策
+      PreventUserExistenceErrors: ENABLED
+
+  # ============================================
+  # App Client - SPA 用（PKCE 認証フロー）
+  # ============================================
+#  UserPoolClientSPA:
+#    Type: AWS::Cognito::UserPoolClient
+#    DependsOn: ResourceServer
+#    Properties:
+#      UserPoolId: !Ref UserPool
+#      ClientName: !Sub "${AWS::StackName}-spa-client"
+#      # SPA はクライアントシークレットなし（パブリッククライアント）
+#      GenerateSecret: false
+#      # 認証フロー
+#      ExplicitAuthFlows:
+#        - ALLOW_REFRESH_TOKEN_AUTH
+#        #- ALLOW_USER_SRP_AUTH    ## Amplify SDK や AWS SDK で直接 Cognito API（InitiateAuth / SRP）を叩いてアプリ内にカスタムログイン画面を作る場合にのみ必要。Hosted UI（OAuth フロー）だけで認証する場合は不要
+#      # OAuth 設定
+#      AllowedOAuthFlows:
+#        - code
+#      AllowedOAuthFlowsUserPoolClient: true
+#      AllowedOAuthScopes:
+#        - openid
+#        - email
+#        - profile
+#        - common-api/read
+#        - common-api/write
+#      # コールバック/ログアウト URL
+#      CallbackURLs: !Ref CognitoCallbackURLs
+#      LogoutURLs: !Ref CognitoLogoutURLs
+#      # サポートするIDプロバイダー
+#      SupportedIdentityProviders:
+#        - COGNITO
+#      # トークン有効期限
+#      AccessTokenValidity: 1        # 1時間
+#      IdTokenValidity: 1            # 1時間
+#      RefreshTokenValidity: 30      # 30日
+#      TokenValidityUnits:
+#        AccessToken: hours
+#        IdToken: hours
+#        RefreshToken: days
+#      # トークン取り消し有効化
+#      EnableTokenRevocation: true
+#      # CSRF 対策
+#      PreventUserExistenceErrors: ENABLED
+
+  # ================================================
+  # App Client - モバイルアプリ用（PKCE 認証フロー）
+  # ================================================
+#  UserPoolClientMobile:
+#    Type: AWS::Cognito::UserPoolClient
+#    DependsOn: ResourceServer
+#    Properties:
+#      UserPoolId: !Ref UserPool
+#      ClientName: !Sub "${AWS::StackName}-mobile-client"
+#      # モバイルもパブリッククライアント（PKCE 使用）
+#      GenerateSecret: false
+#      # 認証フロー
+#      ExplicitAuthFlows:
+#        - ALLOW_REFRESH_TOKEN_AUTH
+#        #- ALLOW_USER_SRP_AUTH    ## Amplify SDK や AWS SDK で直接 Cognito API（InitiateAuth / SRP）を叩いてアプリ内にカスタムログイン画面を作る場合にのみ必要。モバイルアプリでもシステムブラウザを使って Hosted UI を使用する場合は不要
+#      # OAuth 設定
+#      AllowedOAuthFlows:
+#        - code
+#      AllowedOAuthFlowsUserPoolClient: true
+#      AllowedOAuthScopes:
+#        - openid
+#        - email
+#        - profile
+#        - common-api/read
+#        - common-api/write
+#      # モバイルアプリ用カスタムスキーム
+#      CallbackURLs:
+#        - "app://callback"
+#      LogoutURLs:
+#        - "app://logout"
+#      # サポートするIDプロバイダー
+#      SupportedIdentityProviders:
+#        - COGNITO
+#      # トークン有効期限（モバイルはリフレッシュトークンを長めに）
+#      AccessTokenValidity: 1        # 1時間
+#      IdTokenValidity: 1            # 1時間
+#      RefreshTokenValidity: 90      # 90日
+#      TokenValidityUnits:
+#        AccessToken: hours
+#        IdToken: hours
+#        RefreshToken: days
+#      # トークン取り消し有効化
+#      EnableTokenRevocation: true
+#      # CSRF 対策
+#      PreventUserExistenceErrors: ENABLED
+
+  # ============================================
+  # User Pool Group - 管理者
+  # ============================================
+#  AdminGroup:
+#    Type: AWS::Cognito::UserPoolGroup
+#    Properties:
+#      UserPoolId: !Ref UserPool
+#      GroupName: admin
+#      Description: 管理者グループ
+#      Precedence: 0
+
+  # ============================================
+  # User Pool Group - 一般ユーザー
+  # ============================================
+#  UserGroup:
+#    Type: AWS::Cognito::UserPoolGroup
+#    Properties:
+#      UserPoolId: !Ref UserPool
+#      GroupName: user
+#      Description: 一般ユーザーグループ
+#      Precedence: 10
+
+# ============================================
+# Outputs
+# ============================================
+Outputs:
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref UserPool
+  UserPoolArn:
+    Description: Cognito User Pool ARN
+    Value: !GetAtt UserPool.Arn
+  UserPoolClientBFFId:
+    Description: User Pool Client ID for BFF
+    Value: !Ref UserPoolClientBFF
+  CognitoDomain:
+    Description: Cognito Hosted UI Domain
+    Value: !If
+      - HasCognitoCustomDomain
+      - !Sub "https://${CognitoCustomDomain}"
+      - !Sub "https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com"
+  # Lambda WebFunction (API,BFF) が Fn::ImportValue で参照する。
+  # 参照されている間は、この Export の値を変更・削除できない (ユーザープールの置換も不可)。
+  # ClientId と ClientSecret は Export しない (クライアントを作り直すと更新できなくなるため。パラメータで渡す)。
+  IssuerURL:
+    Description: Issuer URL for Token Verification
+    Value: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+    Export:
+      Name: !Sub "${AWS::StackName}-IssuerURL"
+  JwksURL:
+    Description: JWKS URL for Token Verification
+    Value: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}/.well-known/jwks.json"
+    Export:
+      Name: !Sub "${AWS::StackName}-JwksURL"

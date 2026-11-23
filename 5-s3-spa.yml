@@ -1,0 +1,222 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >
+  Creates the infrastructure to host and expose a Single Page Application:
+      - An Amazon S3 bucket for hosting the application
+      - An Amazon CloudFront distribution to expose the application
+      - An Amazon S3 bucket for hosting bucket and cloudfront access logs
+
+# 注意: このスタックは任意のリージョン (例: ap-northeast-1) に作成できる。リージョンに依存するのは S3 バケットのみ。
+#       CloudFront はグローバルサービスで、ACM 証明書だけは、スタックのリージョンに関わらず us-east-1 で発行したものが必要。
+
+Parameters:
+  AppName:
+    Type: String
+    Description: >
+      Name used for the S3 buckets ("bucket-<AppName>-<AWS Account ID>" and its "-logs" bucket),
+      the CloudFront OAC and the Distribution name tag. Lowercase letters, numbers and hyphens only.
+    AllowedPattern: ^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$
+    ConstraintDescription: 3-32 characters. Lowercase letters, numbers and hyphens only (S3 bucket name rules).
+    Default: "app1"
+
+  AcmCertificateArn:
+    Type: String
+    Description: >
+      ACM Certificate ARN for CloudFront - *.example.com.
+      CloudFront only accepts certificates issued in us-east-1, regardless of the Region this stack is created in.
+      If "", CloudFront Default Cert (*.cloudfront.net) enabled.
+    Default: "arn:aws:acm:us-east-1:xxxxxxxxxxxx:certificate/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+
+  DistributionCNAME:
+    Type: String
+    Description: CNAME for CloudFront distribution. If "", the Distribution-Aliases is disabled.
+    Default: "app1.example.com"
+
+Conditions:
+  HasAcmCertificate: !Not [!Equals [!Ref AcmCertificateArn, ""]]
+  HasDistributionCNAME: !Not [!Equals [!Ref DistributionCNAME, ""]]
+
+Resources:
+
+  # The Amazon S3 bucket into which our Single Page Application build files must be deployed
+  BucketSPA:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete  # Retain | Delete  本番環境では Retain 推奨
+    # ログバケットのポリシーが先に有効になっていること (S3 サーバーアクセスログの出力先)
+    DependsOn: BucketLogPolicy
+    Properties:
+      BucketName: !Sub "bucket-${AppName}-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls : true
+        BlockPublicPolicy : true
+        IgnorePublicAcls : true
+        RestrictPublicBuckets : true
+      LoggingConfiguration:
+        DestinationBucketName: !Ref BucketLog
+        LogFilePrefix: s3-access-logs
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+        - ServerSideEncryptionByDefault:
+            SSEAlgorithm: 'AES256'
+
+  # The Amazon S3 bucket policy for securing the bucket hosting the application
+  BucketSPAPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BucketSPA
+      PolicyDocument:
+        Id: PolicyForSPABucket
+        Version: 2012-10-17
+        Statement:
+          - Sid: PolicyForCloudFrontPrivateContent
+            Effect: Allow
+            Resource: !Sub "${BucketSPA.Arn}/*"
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${DistributionSPA}"
+            Action: s3:GetObject*
+
+  # The Amazon S3 bucket into which access logs from S3 (for the application) and CloudFront will be put
+  BucketLog:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete  # Retain | Delete  本番環境では Retain 推奨
+    Properties:
+      BucketName: !Sub "bucket-${AppName}-${AWS::AccountId}-logs"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls : true
+        BlockPublicPolicy : true
+        IgnorePublicAcls : true
+        RestrictPublicBuckets : true
+      # CloudFront の標準ログ (旧方式) は、バケットの ACL を使ってログ配信アカウントに書き込み権限を付与する。
+      # そのため ACL を無効化 (BucketOwnerEnforced) せず、BucketOwnerPreferred にする。
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerPreferred
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+        - ServerSideEncryptionByDefault:
+            SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldLogs
+            Status: Enabled
+            ExpirationInDays: 90
+
+  BucketLogPolicy:
+    Type: 'AWS::S3::BucketPolicy'
+    Properties:
+      Bucket: !Ref BucketLog
+      PolicyDocument:
+        Id: S3LoggingPolicy
+        Version: 2012-10-17
+        Statement:
+          - Sid: PolicyForS3ServerLog
+            Effect: Allow
+            Resource: !Sub "${BucketLog.Arn}/*"
+            Principal:
+              Service: logging.s3.amazonaws.com
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+            Action: s3:PutObject
+
+  # The Amazon CloudFront distribution exposing our Single Page Application
+  # Policies can be found here: https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-response-headers-policies.html
+  DistributionSPA:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        ##Comment: s3-distribution
+        HttpVersion: http2
+        Origins:
+        - Id: S3Origin
+          DomainName: !GetAtt BucketSPA.RegionalDomainName
+          OriginAccessControlId: !GetAtt CloudFrontOAC.Id
+          S3OriginConfig:
+            OriginAccessIdentity: ""
+        DefaultRootObject: index.html
+        Aliases: !If
+          - HasDistributionCNAME
+          - - !Ref DistributionCNAME
+          - !Ref AWS::NoValue
+        ViewerCertificate: !If
+          - HasAcmCertificate
+          - AcmCertificateArn: !Ref AcmCertificateArn
+            MinimumProtocolVersion: TLSv1.2_2021
+            SslSupportMethod: sni-only
+          - CloudFrontDefaultCertificate: true
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          Compress: true
+          # CachingOptimized は、オリジンの Cache-Control を尊重し、未指定なら 24 時間キャッシュする。
+          # index.html が古いまま残らないよう、S3 へのアップロード時にオブジェクトごとに Cache-Control を付ける：
+          #   index.html     : --cache-control "no-cache"                        (毎回オリジンに再検証)
+          #   assets/* (ハッシュ付き) : --cache-control "public,max-age=31536000,immutable"
+          #   例) aws s3 cp dist/index.html s3://<BucketName>/index.html --cache-control "no-cache"
+          # 付け忘れた場合は、デプロイ後に aws cloudfront create-invalidation --paths "/index.html" で無効化する。
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # CachingOptimized
+          OriginRequestPolicyId: 88a5eaf4-2fd4-4709-b370-b4c650ea3fcf # CORS-S3Origin
+          ResponseHeadersPolicyId: eaab4381-ed33-4a86-88ca-d9558dc6cd63 # CORS-with-preflight-and-SecurityHeadersPolicy   <<< CORS をアプリ側で実装する場合は不要
+#        CacheBehaviors:
+#          - PathPattern: <文字列>
+#            TargetOriginId: <オリジンID>
+#            ViewerProtocolPolicy: redirect-to-https
+#            AllowedMethods:
+#              - GET
+#              - HEAD
+#              - OPTIONS
+#            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # CachingOptimized
+#            OriginRequestPolicyId: 88a5eaf4-2fd4-4709-b370-b4c650ea3fcf # CORS-S3Origin
+#            ResponseHeadersPolicyId: eaab4381-ed33-4a86-88ca-d9558dc6cd63 # CORS-with-preflight-and-SecurityHeadersPolicy   <<< CORS をアプリ側で実装する場合は不要
+        # SPA のクライアント側ルーティング用: オブジェクトが無い場合 (S3 は 403 を返す) は index.html を 200 で返す。
+        # 存在しない JS / CSS も HTML で返る点に注意 (README.md 参照)。
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+        PriceClass: PriceClass_200
+        Logging:
+          Bucket: !GetAtt BucketLog.RegionalDomainName
+          Prefix: 'cloudfront-access-logs'
+        #ConnectionMode: direct
+        #TenantConfig:
+      Tags:
+        - Key: Name
+          Value: !Sub "Distribution-${AppName}"
+
+  # The Amazon CloudFront origin access control
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Description: Origin Access Control for the SPA bucket
+        Name: !Sub "OAC-${AppName}"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+Outputs:
+  BucketName:
+    Description: "S3 Bucket Name"
+    Value: !Ref BucketSPA
+  DistributionDomain:
+    Description: "CloudFront Distribution Domain Name"
+    Value: !GetAtt DistributionSPA.DomainName
+  DistributionId:
+    Description: "CloudFront Distribution ID"
+    Value: !Ref DistributionSPA

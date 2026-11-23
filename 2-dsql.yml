@@ -1,0 +1,140 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: >
+  DSQL and Connect Policies, Roles
+
+Parameters:
+#  DSQLClusterName:
+#    Type: String
+#    Description: Name tag for the DSQL Cluster
+#    Default: "DSQLCluster-api1"
+#
+#  DSQLConnectAdminPolicyName:
+#    Type: String
+#    Description: Name for the DSQL Admin Connect Policy
+#    Default: "DSQLConnectAdminPolicy-api1"
+#
+#  DSQLConnectPolicyName:
+#    Type: String
+#    Description: Name for the DSQL Connect Policy
+#    Default: "DSQLConnectPolicy-api1"
+
+  DSQLSwitchRoleAccount:
+    Type: String
+    Description: AWS AccountID to switch DSQL Connect Role. If "", set to same AWS AccountId.
+    Default: ""
+
+Conditions:
+  HasDSQLSwitchRoleAccount: !Not [!Equals [!Ref DSQLSwitchRoleAccount, ""]]
+
+Resources:
+  # Aurora DSQL クラスタ
+  DSQLCluster:
+    Type: AWS::DSQL::Cluster
+    Properties:
+      DeletionProtectionEnabled: false
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}
+          #Value: !Ref DSQLClusterName
+
+  # DSQL 管理者接続ポリシー
+  DSQLConnectAdminPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Join [ "-", [ !Ref AWS::Region, !Ref AWS::StackName, "DbConnectAdminPolicy" ] ]
+      #ManagedPolicyName: !Join [ "-", [ !Ref AWS::Region, !Ref DSQLConnectAdminPolicyName ] ]
+      Description: Policy for Aurora DSQL DbConnectAdmin access
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - dsql:DbConnectAdmin
+            Resource: !Sub "arn:aws:dsql:${AWS::Region}:${AWS::AccountId}:cluster/${DSQLCluster}"
+
+  # DSQL 接続ポリシー
+  DSQLConnectPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Join [ "-", [ !Ref AWS::Region, !Ref AWS::StackName, "DbConnectPolicy" ] ]
+      #ManagedPolicyName: !Join [ "-", [ !Ref AWS::Region, !Ref DSQLConnectPolicyName ] ]
+      Description: Policy for Aurora DSQL DbConnect access
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - dsql:DbConnect
+            Resource: !Sub "arn:aws:dsql:${AWS::Region}:${AWS::AccountId}:cluster/${DSQLCluster}"
+
+  # DSQL 管理者接続ロール
+  DSQLConnectAdminRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Join [ "-", [ !Ref AWS::StackName, "DbConnectAdminRole" ] ]
+      Description: Role for Aurora DSQL DbConnectAdmin. Used by Management.
+      MaxSessionDuration: 43200
+      ManagedPolicyArns:
+        - !Ref DSQLConnectAdminPolicy
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal:
+              AWS: !If
+              - HasDSQLSwitchRoleAccount
+              - !Ref DSQLSwitchRoleAccount
+              - !Ref AWS::AccountId
+#            Condition: 
+#              Bool: 
+#                aws:MultiFactorAuthPresent: true
+
+  # DSQL 一般接続ロール
+  DSQLConnectRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Join [ "-", [ !Ref AWS::StackName, "DbConnectRole" ] ]
+      Description: Role for Aurora DSQL DbConnect. Used by Management.
+      MaxSessionDuration: 43200
+      ManagedPolicyArns:
+        - !Ref DSQLConnectPolicy
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal:
+              AWS: !If
+              - HasDSQLSwitchRoleAccount
+              - !Ref DSQLSwitchRoleAccount
+              - !Ref AWS::AccountId
+#            Condition: 
+#              Bool: 
+#                aws:MultiFactorAuthPresent: true
+
+Outputs:
+  DSQLClusterOutput:
+    Description: "Aurora DSQL Cluster ARN"
+    Value: !Sub "arn:aws:dsql:${AWS::Region}:${AWS::AccountId}:cluster/${DSQLCluster}"
+  # Lambda WebFunction (API) が Fn::ImportValue で参照する。参照されている間は、この Export の値を変更・削除できない (クラスタの置換も不可)。
+  DSQLClusterEndpointOutput:
+    Description: "Aurora DSQL Cluster Endpoint"
+    Value: !GetAtt DSQLCluster.Endpoint
+    Export:
+      Name: !Sub "${AWS::StackName}-ClusterEndpoint"
+  DSQLConnectAdminPolicyOutput:
+    Description: "DSQL ConnectAdmin Policy ARN"
+    Value: !Ref DSQLConnectAdminPolicy
+  # Lambda WebFunction (API) が Fn::ImportValue で参照する。参照されている間は、この Export の値を変更・削除できない (クラスタの置換も不可)。
+  DSQLConnectPolicyOutput:
+    Description: "DSQL Connect Policy ARN"
+    Value: !Ref DSQLConnectPolicy
+    Export:
+      Name: !Sub "${AWS::StackName}-ConnectPolicyArn"
+  DSQLConnectAdminRoleOutput:
+    Description: "DSQL ConnectAdmin Role ARN"
+    Value: !GetAtt DSQLConnectAdminRole.Arn
+  DSQLConnectRoleOutput:
+    Description: "DSQL Connect Role ARN"
+    Value: !GetAtt DSQLConnectRole.Arn
