@@ -139,7 +139,7 @@ aws cloudformation deploy \
 | `DSQLDeletionProtection` | `false` | クラスタの削除保護。`true` の間は、クラスタとスタックを削除できない (データの誤削除を防ぐ)。本番では `true` を推奨。 |
 
 - IAM Identity Center (SSO) でログインした人や、別のロールから AssumeRole する場合 (ロールの連鎖) は、セッション時間の設定に関わらず **最大 1 時間** になる。最大値が効くのは、IAM ユーザーの認証情報から直接 AssumeRole する場合だけ。
-- 1 時間を超えて使う場合は、AssumeRole のときに `--duration-seconds` で指定する (パラメータの値以下)。
+- 1 時間を超えて使う場合は、先に `DSQLConnectAdminRoleMaxSessionDuration` を必要な秒数以上にしてスタックを更新し、AssumeRole のときに `--duration-seconds` で指定する (パラメータの値以下)。既定値 3600 のままでは、次の例 (7200 秒) はエラーになる。
   ```bash
   aws sts assume-role --role-arn <DSQLConnectAdminRoleOutput> \
     --role-session-name "$(whoami)-dsql-admin" --duration-seconds 7200
