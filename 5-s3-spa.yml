@@ -33,6 +33,14 @@ Parameters:
     Description: CNAME for CloudFront distribution. If "", the Distribution-Aliases is disabled.
     Default: "app1.example.com"
 
+  LogBucketExpirationInDays:
+    Type: Number
+    Description: >
+      Days after which access logs in the log bucket ("bucket-<AppName>-logs-<AWS Account ID>-<Region>") are deleted (S3 lifecycle expiration).
+    # S3 ライフサイクルで、ログを作成から何日後に削除するか (1 以上の整数)
+    MinValue: 1
+    Default: 1500
+
 Conditions:
   HasAcmCertificate: !Not [!Equals [!Ref AcmCertificateArn, ""]]
   HasDistributionCNAME: !Not [!Equals [!Ref DistributionCNAME, ""]]
@@ -107,7 +115,7 @@ Resources:
         Rules:
           - Id: DeleteOldLogs
             Status: Enabled
-            ExpirationInDays: 90
+            ExpirationInDays: !Ref LogBucketExpirationInDays
 
   BucketLogPolicy:
     Type: 'AWS::S3::BucketPolicy'

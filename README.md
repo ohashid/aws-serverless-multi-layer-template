@@ -201,6 +201,7 @@ aws cloudformation deploy \
 - 実行環境数とリクエストレートの上限は、`EndpointMaxEnvironments` (既定 `10`。2〜10000、`0` = 上限なし、`1` は不可) と `EndpointRateLimit` (既定 `-1` = 上限なし。100〜1000 は 100 刻み、2000〜10000 は 1000 刻み、`0` = 全リクエスト拒否) で変えられる。同時に処理できるリクエスト数の上限は `EndpointMaxEnvironments × MaxConcurrencyPerEnvironment` で、DSQL の接続数の上限にもなる。BFF (4) も同じパラメータを持つ。
 - ZIP を置く前にこのスタックを作ると、Revision の作成が失敗する。
 - Web Function のログは、このスタックが作るロググループ `/aws/lambda/web/WebFunction-<AppName>` と、その `.local` に出力される。BFF (4) も同じ。保持期間はパラメータ `LogRetentionInDays` (既定 `30` 日) で変えられる。スタックを削除すると、ログも削除される。
+- CloudFront のアクセスログは、ログバケット `bucket-<AppName>-logs-<AccountId>-<Region>` に保存され、パラメータ `LogBucketExpirationInDays` (既定 `1500` 日) を過ぎると S3 ライフサイクルで削除される。BFF (4) と SPA (5) も同じパラメータを持つ。
   - **このテンプレートの変更前に作ったスタック** を更新する場合、Lambda が自動で作った同じ名前のロググループがあるため、作成が `already exists` で失敗する。先に `aws logs delete-log-group --log-group-name /aws/lambda/web/WebFunction-<AppName>` (と `.local` を付けた名前) で削除してから更新する (それまでのログは消える)。
 
 ### 1-6. BFF のビルドと配置、BFF (4)
