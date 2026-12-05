@@ -75,8 +75,17 @@ aws cloudformation deploy \
   --template-file 0-s3-codebucket.yml \
   --stack-name app1-codebucket
 
-CODE_BUCKET=$(out app1-codebucket BucketName)   # 既定は bucket-code-<AccountId>
+CODE_BUCKET=$(out app1-codebucket BucketName)   # 既定は bucket-code-<AccountId>-<Region>
 ```
+
+**コードバケットは、アカウントとリージョンごとに 1 つあればよい。** 複数のプロジェクト (モノリス版、マルチレイヤー版など) で共用できる。
+既定名 (`bucket-code-<AccountId>-<Region>`) のバケットがすでにあると、このスタックの作成は `already exists` で失敗する。これは作成済みという意味なので、次のようにする。
+
+1. 失敗したスタック (`ROLLBACK_COMPLETE`) を削除する (`aws cloudformation delete-stack --stack-name <スタック名>`)。既存のバケットは消えない。
+2. 既存のバケット名を、以降の手順の `CodeBucket` に指定して進む。
+3. 既存のバケットのポリシーで、このプロジェクトの Web Function 名が許可されているか確認する (`0-s3-codebucket.yml` のパラメータ `FunctionNamePattern`。既定は `*` = すべて許可)。
+
+共用している間は、コードバケットのスタックを削除しない (他のプロジェクトの Revision が、バケット内のコードを参照している)。
 
 ### 1-2. Cognito (1)
 
@@ -157,7 +166,7 @@ aws cloudformation deploy \
     DistributionCNAME=api1.example.com
 ```
 
-- `AppName` は、関数名、IAM ロール名、ログバケット名に使う。**小文字・数字・ハイフンのみ** (バケット名の制約)。
+- `AppName` は、関数名、IAM ロール名、ログバケット名に使う。**小文字・数字・ハイフンで 3〜20 文字** (バケット名の制約。アカウント ID とリージョン名も含めるため)。
 - `DSQLClusterUser` は、1-7 で作る DB ロール名と一致させる。
 - 実行環境数とリクエストレートの上限は、`EndpointMaxEnvironments` (既定 `10`。2〜10000、`0` = 上限なし、`1` は不可) と `EndpointRateLimit` (既定 `-1` = 上限なし。100〜1000 は 100 刻み、2000〜10000 は 1000 刻み、`0` = 全リクエスト拒否) で変えられる。同時に処理できるリクエスト数の上限は `EndpointMaxEnvironments × MaxConcurrencyPerEnvironment` で、DSQL の接続数の上限にもなる。BFF (4) も同じパラメータを持つ。
 - ZIP を置く前にこのスタックを作ると、Revision の作成が失敗する。
@@ -444,10 +453,10 @@ SPA 用バケットとコードバケットはバージョニングが有効な�
 
 | スタック | バケット (既定名) |
 |---|---|
-| 5-s3-spa | `bucket-app1-<AccountId>` / `bucket-app1-<AccountId>-logs` |
-| 4-lambda-webfuction-bff | `bucket-logs-bff1-<AccountId>` |
-| 3-lambda-webfuction-api | `bucket-logs-api1-<AccountId>` |
-| 0-s3-codebucket | `bucket-code-<AccountId>` |
+| 5-s3-spa | `bucket-app1-<AccountId>-<Region>` / `bucket-app1-logs-<AccountId>-<Region>` |
+| 4-lambda-webfuction-bff | `bucket-bff1-logs-<AccountId>-<Region>` |
+| 3-lambda-webfuction-api | `bucket-api1-logs-<AccountId>-<Region>` |
+| 0-s3-codebucket | `bucket-code-<AccountId>-<Region>` (他のプロジェクトと共用している場合は削除しない) |
 
 > **注意**: 以下は元に戻せない。バケット名を必ず確認してから実行する。
 > コードバケットは、Web Function の Revision が参照するオブジェクトバージョンを削除するため、
@@ -480,8 +489,8 @@ export AWS_DEFAULT_REGION=ap-northeast-1   # スタックを作成したリー�
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 
 # 1. バケットを空にする (SPA 本体とログ)
-empty_bucket "bucket-app1-${ACCOUNT_ID}"
-empty_bucket "bucket-app1-${ACCOUNT_ID}-logs"
+empty_bucket "bucket-app1-${ACCOUNT_ID}-${AWS_DEFAULT_REGION}"
+empty_bucket "bucket-app1-logs-${ACCOUNT_ID}-${AWS_DEFAULT_REGION}"
 
 # 2. スタックを削除する
 aws cloudformation delete-stack --stack-name app1-spa
@@ -490,7 +499,7 @@ aws cloudformation wait stack-delete-complete --stack-name app1-spa
 
 - 手順 2 が `DELETE_FAILED` になった場合は、削除の間に CloudFront / S3 のログが書き込まれた可能性が高い。
   もう一度 `empty_bucket` を実行してから、`delete-stack` を再実行する。
-- 4 (BFF) と 3 (API) は `bucket-logs-<AppName>-<AccountId>` を、0 は `bucket-code-<AccountId>` を同じ手順で空にする。
+- 4 (BFF) と 3 (API) は `bucket-<AppName>-logs-<AccountId>-<Region>` を、0 は `bucket-code-<AccountId>-<Region>` を同じ手順で空にする。
 
 ### 5-3. 削除順
 

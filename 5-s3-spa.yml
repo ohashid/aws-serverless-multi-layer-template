@@ -13,10 +13,11 @@ Parameters:
   AppName:
     Type: String
     Description: >
-      Name used for the S3 buckets ("bucket-<AppName>-<AWS Account ID>" and its "-logs" bucket),
+      Name used for the S3 buckets ("bucket-<AppName>-<AWS Account ID>-<Region>" and "bucket-<AppName>-logs-<AWS Account ID>-<Region>"),
       the CloudFront OAC and the Distribution name tag. Lowercase letters, numbers and hyphens only.
-    AllowedPattern: ^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$
-    ConstraintDescription: 3-32 characters. Lowercase letters, numbers and hyphens only (S3 bucket name rules).
+    # バケット名 (最大 63 文字) にアカウント ID とリージョン名を含めるため、3〜20 文字に制限する
+    AllowedPattern: ^[a-z0-9][a-z0-9-]{1,18}[a-z0-9]$
+    ConstraintDescription: 3-20 characters. Lowercase letters, numbers and hyphens only (S3 bucket name rules).
     Default: "app1"
 
   AcmCertificateArn:
@@ -45,7 +46,7 @@ Resources:
     # ログバケットのポリシーが先に有効になっていること (S3 サーバーアクセスログの出力先)
     DependsOn: BucketLogPolicy
     Properties:
-      BucketName: !Sub "bucket-${AppName}-${AWS::AccountId}"
+      BucketName: !Sub "bucket-${AppName}-${AWS::AccountId}-${AWS::Region}"
       PublicAccessBlockConfiguration:
         BlockPublicAcls : true
         BlockPublicPolicy : true
@@ -85,7 +86,7 @@ Resources:
     Type: AWS::S3::Bucket
     DeletionPolicy: Delete  # Retain | Delete  本番環境では Retain 推奨
     Properties:
-      BucketName: !Sub "bucket-${AppName}-${AWS::AccountId}-logs"
+      BucketName: !Sub "bucket-${AppName}-logs-${AWS::AccountId}-${AWS::Region}"
       PublicAccessBlockConfiguration:
         BlockPublicAcls : true
         BlockPublicPolicy : true

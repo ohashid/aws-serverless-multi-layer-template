@@ -7,7 +7,10 @@ Parameters:
 
   AppName:
     Type: String
-    Description: Name used for the Lambda Web Function, IAM role, log bucket, CloudFront and OAC
+    Description: Name used for the Lambda Web Function, IAM role, log bucket, CloudFront and OAC. Lowercase letters, numbers and hyphens only.
+    # バケット名 (最大 63 文字) にアカウント ID とリージョン名を含めるため、3〜20 文字に制限する
+    AllowedPattern: ^[a-z0-9][a-z0-9-]{1,18}[a-z0-9]$
+    ConstraintDescription: 3-20 characters. Lowercase letters, numbers and hyphens only (S3 bucket name rules).
     Default: "bff1"
 
   CodeBucket:
@@ -275,7 +278,7 @@ Resources:
     Type: AWS::S3::Bucket
     DeletionPolicy: Delete
     Properties:
-      BucketName: !Sub "bucket-logs-${AppName}-${AWS::AccountId}"
+      BucketName: !Sub "bucket-${AppName}-logs-${AWS::AccountId}-${AWS::Region}"
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
