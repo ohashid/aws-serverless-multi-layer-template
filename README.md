@@ -1,6 +1,6 @@
-# pj-templates
+# aws-serverless-multi-layer-template
 
-完全サーバレス構成のインフラ用 CloudFormation テンプレート。
+SPA / スマホアプリ + BFF + API + Cognito + Aurora DSQL の、完全サーバレス構成のインフラ用 CloudFormation テンプレート。
 
 | ファイル | 内容 |
 |---|---|
@@ -24,68 +24,282 @@
 
 ---
 
-## 1. スタックの削除手順 (DeletionPolicy: Delete のバケットを空にする)
+## 構成
 
-次のバケットは `DeletionPolicy: Delete` (または未指定で Delete 扱い) で、**中身が残っているとスタックの削除が `DELETE_FAILED` になる**。
-SPA 用バケットとコードバケットはバージョニングが有効なので、`aws s3 rm --recursive` だけでは旧バージョンと削除マーカーが残る。バージョンも含めて空にする (以下の `empty_bucket` は、バージョニング無効のログバケットにもそのまま使える)。
+```
+ブラウザ ─ CloudFront ─(OAC)─ S3 (SPA)                                  app1.example.com  (5)
+   │
+   └─ CloudFront ─(OAC)─ Web Function: BFF (Next.js)                    bff1.example.com  (4)
+                            │  ログイン (OIDC / 認可コード)  → Cognito   auth1.example.com (1)
+                            └─ API 呼び出し (Bearer トークン)
+スマホアプリ ─ CloudFront ─(OAC)─ Web Function: API (Express) ─ Aurora DSQL   api1.example.com  (3) / (2)
+```
 
-| スタック | バケット (既定名) |
+- BFF は Cognito のクライアントシークレットを持つ機密クライアントで、トークンをサーバ側で扱い、ブラウザには暗号化した Session Cookie だけを渡す。BFF は DB と通信しない。
+- API は `Authorization: Bearer <アクセストークン>` を Cognito の JWKS で検証し、DSQL に接続する。
+- Web Function のエンドポイントは `IamAuth` で、CloudFront (OAC) 経由のアクセスだけを許可する。
+
+---
+
+## 1. デプロイ手順 (初回)
+
+以下の例は、次の名前を使う。環境に合わせて置き換える。
+
+| 項目 | 例 |
 |---|---|
-| 5-s3-spa | `bucket-app1-<AccountId>` / `bucket-app1-<AccountId>-logs` |
-| 4-lambda-webfuction-bff | `bucket-logs-bff1-<AccountId>` |
-| 3-lambda-webfuction-api | `bucket-logs-api1-<AccountId>` |
-| 0-s3-codebucket | `bucket-code-<AccountId>` |
+| リージョン | `ap-northeast-1` |
+| スタック名 | `app1-codebucket` (0) / `app1-cognito` (1) / `app1-dsql` (2) / `app1-api` (3) / `app1-bff` (4) / `app1-spa` (5) |
+| ドメイン | `app1.example.com` (SPA) / `bff1.example.com` (BFF) / `api1.example.com` (API) / `auth1.example.com` (Cognito) |
+| ACM 証明書 | `*.example.com` を含む、**us-east-1** の証明書 1 枚 |
 
-> **注意**: 以下は元に戻せない。バケット名を必ず確認してから実行する。
-> コードバケットは、Web Function の Revision が参照するオブジェクトバージョンを削除するため、
-> 先に 3 と 4 のスタックを削除してから空にする。
+### 1-0. 共通の準備
 
-### 1-1. バケットを空にする関数
-
-`jq` が必要。
+以降のコマンドは、同じシェルで続けて実行する前提で、変数とヘルパー関数を使う。
 
 ```bash
-empty_bucket() {
-  local bucket="$1"
-  echo "emptying s3://${bucket} (all versions and delete markers)"
-  while : ; do
-    local out
-    out=$(aws s3api list-object-versions --bucket "$bucket" --max-items 1000 --output json \
-      --query '{Objects: [Versions, DeleteMarkers][][].{Key: Key, VersionId: VersionId}}')
-    if [ "$(echo "$out" | jq '(.Objects // []) | length')" = "0" ]; then
-      break
-    fi
-    aws s3api delete-objects --bucket "$bucket" --delete "$out" > /dev/null
-  done
+export AWS_DEFAULT_REGION=ap-northeast-1
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+CERT_ARN=arn:aws:acm:us-east-1:${ACCOUNT_ID}:certificate/<id>   # us-east-1 の証明書
+
+# スタックの Output を取得する: out <スタック名> <OutputKey>
+out() {
+  aws cloudformation describe-stacks --stack-name "$1" \
+    --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
 }
 ```
 
-### 1-2. 削除の流れ (例: SPA)
+### 1-1. コードバケット (0)
 
 ```bash
-export AWS_DEFAULT_REGION=ap-northeast-1   # スタックを作成したリージョン
-ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+aws cloudformation deploy \
+  --template-file 0-s3-codebucket.yml \
+  --stack-name app1-codebucket
 
-# 1. バケットを空にする (SPA 本体とログ)
-empty_bucket "bucket-app1-${ACCOUNT_ID}"
-empty_bucket "bucket-app1-${ACCOUNT_ID}-logs"
-
-# 2. スタックを削除する
-aws cloudformation delete-stack --stack-name <5 のスタック名>
-aws cloudformation wait stack-delete-complete --stack-name <5 のスタック名>
+CODE_BUCKET=$(out app1-codebucket BucketName)   # 既定は bucket-code-<AccountId>
 ```
 
-- 手順 2 が `DELETE_FAILED` になった場合は、削除の間に CloudFront / S3 のログが書き込まれた可能性が高い。
-  もう一度 `empty_bucket` を実行してから、`delete-stack` を再実行する。
-- 4 (BFF) と 3 (API) は `bucket-logs-<AppName>-<AccountId>` を、0 は `bucket-code-<AccountId>` を同じ手順で空にする。
+### 1-2. Cognito (1)
 
-### 1-3. 削除順
+```bash
+aws cloudformation deploy \
+  --template-file 1-cognito-userpool.yml \
+  --stack-name app1-cognito \
+  --parameter-overrides \
+    CognitoCustomDomain=auth1.example.com \
+    CognitoAcmCertificateArn=${CERT_ARN} \
+    CognitoCallbackURLs=https://bff1.example.com/auth/callback \
+    CognitoLogoutURLs=https://app1.example.com
+```
 
-1. `5-s3-spa` (SPA)
-2. `4-lambda-webfuction-bff` (BFF)
-3. `3-lambda-webfuction-api` (API)
-4. `2-dsql` / `1-cognito-userpool` (他のスタックから参照されなくなってから)
-5. `0-s3-codebucket` (コードバケット。最後)
+- **コールバック URL とログアウト URL は必ず指定する。** 既定値には `http://localhost:3000` が含まれる。ローカル開発でも使う検証環境だけ、`CognitoCallbackURLs=http://localhost:3000/auth/callback,https://bff1.example.com/auth/callback` のようにカンマ区切りで追加する。
+- カスタムドメインを使うには、親ドメイン (`example.com`) に A レコードが必要 (4-4)。
+- カスタムドメインを使わない場合は、`CognitoCustomDomain=` を空にし、`CognitoDomainPrefix` に、リージョン内で一意なプレフィックスを指定する (`<prefix>.auth.ap-northeast-1.amazoncognito.com` になる)。
+- SES でメールを送る場合は、`SesSourceArn`、`SesFromAddress`、`SesReplyToAddress` を指定する。
+
+作成後、BFF と API に渡す値を取得する。
+
+```bash
+USER_POOL_ID=$(out app1-cognito UserPoolId)
+CLIENT_ID=$(out app1-cognito UserPoolClientBFFId)
+
+# カスタムドメインの DNS (1-8) の向き先 (Cognito が割り当てる CloudFront のドメイン)
+aws cognito-idp describe-user-pool-domain --domain auth1.example.com \
+  --query 'DomainDescription.CloudFrontDistribution' --output text
+```
+
+クライアントシークレットは Output に出していない。BFF (1-6) の作成時に、CLI で取得して直接渡す (画面やファイルに残さない)。
+
+### 1-3. DSQL (2)
+
+```bash
+aws cloudformation deploy \
+  --template-file 2-dsql.yml \
+  --stack-name app1-dsql \
+  --capabilities CAPABILITY_NAMED_IAM
+```
+
+| Output | 内容 |
+|---|---|
+| `DSQLClusterEndpointOutput` | クラスタのエンドポイント (`<id>.dsql.<region>.on.aws`) |
+| `DSQLConnectAdminRoleOutput` | `admin` で接続するために AssumeRole するロール (マイグレーションなどの管理作業用) |
+
+### 1-4. API のビルドと配置
+
+ZIP のルートに、起動ファイル `index.js` と `node_modules` を置く。アプリは環境変数 `AWS_LAMBDA_HTTP_ENDPOINT` の host:port で待ち受ける (4-1)。
+
+```bash
+# API のプロジェクトで実行する
+npm ci --omit=dev
+zip -qr ../api1.zip . -x '.git/*'
+
+API_VERSION=$(aws s3api put-object --bucket "${CODE_BUCKET}" \
+  --key app/api1.zip --body ../api1.zip --query VersionId --output text)
+echo "${API_VERSION}"
+```
+
+### 1-5. API (3)
+
+```bash
+aws cloudformation deploy \
+  --template-file 3-lambda-webfuction-api.yml \
+  --stack-name app1-api \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides \
+    AppName=api1 \
+    CodeBucket=${CODE_BUCKET} \
+    CodeKey=app/api1.zip \
+    CodeObjectVersion=${API_VERSION} \
+    CognitoStackName=app1-cognito \
+    CognitoClientId=${CLIENT_ID} \
+    DSQLStackName=app1-dsql \
+    DSQLClusterUser=app_user \
+    AcmCertificateArn=${CERT_ARN} \
+    DistributionCNAME=api1.example.com
+```
+
+- `AppName` は、関数名、IAM ロール名、ログバケット名に使う。**小文字・数字・ハイフンのみ** (バケット名の制約)。
+- `DSQLClusterUser` は、1-7 で作る DB ロール名と一致させる。
+- ZIP を置く前にこのスタックを作ると、Revision の作成が失敗する。
+
+### 1-6. BFF のビルドと配置、BFF (4)
+
+Next.js の `next.config.js` に `output: "standalone"` を設定してビルドし、ZIP のルートに起動ファイル `index.js` を置く (4-1)。
+
+```bash
+# BFF のプロジェクトで実行する
+npm ci && npm run build
+
+rm -rf bundle && mkdir bundle
+cp -r .next/standalone/. bundle/
+mkdir -p bundle/.next && cp -r .next/static bundle/.next/static
+[ -d public ] && cp -r public bundle/public
+cp deploy/index.js bundle/index.js      # 4-1 の起動ファイル
+(cd bundle && zip -qr ../bff1.zip .)
+
+BFF_VERSION=$(aws s3api put-object --bucket "${CODE_BUCKET}" \
+  --key app/bff1.zip --body bff1.zip --query VersionId --output text)
+echo "${BFF_VERSION}"
+```
+
+**初回 (スタックの作成) だけ**、`CognitoClientSecret` と `SessionSecret` を渡す。2 回目以降の手順は 1-9 を参照。
+
+```bash
+# 初回のみ。2 回目以降は、このコマンドをそのまま再実行しない (1-9 参照)
+aws cloudformation deploy \
+  --template-file 4-lambda-webfuction-bff.yml \
+  --stack-name app1-bff \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides \
+    AppName=bff1 \
+    CodeBucket=${CODE_BUCKET} \
+    CodeKey=app/bff1.zip \
+    CodeObjectVersion=${BFF_VERSION} \
+    CognitoStackName=app1-cognito \
+    CognitoClientId=${CLIENT_ID} \
+    CognitoUserPoolDomain=auth1.example.com \
+    CognitoClientSecret=$(aws cognito-idp describe-user-pool-client \
+      --user-pool-id "${USER_POOL_ID}" --client-id "${CLIENT_ID}" \
+      --query 'UserPoolClient.ClientSecret' --output text) \
+    SessionSecret=$(openssl rand -hex 32) \
+    BffOrigin=https://bff1.example.com \
+    SpaOrigin=https://app1.example.com \
+    ApiBaseUrl=https://api1.example.com \
+    AcmCertificateArn=${CERT_ARN} \
+    DistributionCNAME=bff1.example.com
+```
+
+- `SessionSecret=$(openssl rand -hex 32)` は、実行するたびに **別の鍵** を生成する。更新時に再実行すると鍵が変わり、ログイン中の全ユーザーのセッションが無効になる。
+- 鍵とクライアントシークレットを控えておく必要はない。2 回目以降は指定しなければ、スタックに保存されている前回の値がそのまま使われる (1-9)。
+- `CognitoUserPoolDomain` は、Cognito のドメイン名 (`https://` なし)。カスタムドメインを使わない場合は `<prefix>.auth.ap-northeast-1.amazoncognito.com`。アプリが期待する形式は、BFF の実装で確認する。
+- `CognitoClientId` と `CognitoClientSecret` は、同じクライアントのものを渡す。
+
+### 1-7. DB ユーザーの作成 (初回のみ)
+
+API の実行ロールは `dsql:DbConnect` だけを持つ。アプリ用の DB ロールを作り、実行ロールに紐付ける。
+`admin` で接続するには、`2-dsql.yml` の `DSQLConnectAdminRole` の資格情報が必要。
+
+```bash
+# DSQLConnectAdminRole を AssumeRole した資格情報 (または、そのロールを使うプロファイル) で実行する
+ENDPOINT=$(out app1-dsql DSQLClusterEndpointOutput)
+export PGPASSWORD=$(aws dsql generate-db-connect-admin-auth-token --hostname "$ENDPOINT")
+psql "host=$ENDPOINT port=5432 dbname=postgres user=admin sslmode=require"
+```
+
+```sql
+CREATE ROLE app_user WITH LOGIN;
+AWS IAM GRANT app_user TO 'arn:aws:iam::<AccountId>:role/WebFunctionRole-api1';  -- 3 の Output WebFunctionRoleOutput
+-- テーブルを作成したあと、アプリ用ロールに必要な権限を付与する (スキーマ名は、実際のものに置き換える)
+-- GRANT USAGE ON SCHEMA public TO app_user;
+-- GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_user;
+```
+
+- `app_user` は、API のパラメータ `DSQLClusterUser` の値と一致させる。
+- マイグレーション (テーブルの作成) は `admin` で実行する。アプリ用ロールにスキーマ変更の権限を与えない。
+- DSQL の SQL の対応範囲や権限モデルは、公式ドキュメントで最新の内容を確認する。
+
+### 1-8. SPA (5) と DNS
+
+```bash
+aws cloudformation deploy \
+  --template-file 5-s3-spa.yml \
+  --stack-name app1-spa \
+  --parameter-overrides \
+    AppName=app1 \
+    AcmCertificateArn=${CERT_ARN} \
+    DistributionCNAME=app1.example.com
+```
+
+SPA のファイルのアップロードは、2 章の手順で行う。
+
+DNS レコードは、テンプレートでは作成しない。Route 53 で、次の向き先に ALIAS (A / AAAA) レコードか CNAME を作成する。
+
+| 名前 | 向き先 |
+|---|---|
+| `app1.example.com` | `out app1-spa DistributionDomain` |
+| `bff1.example.com` | `out app1-bff CloudFrontDistributionOutput` |
+| `api1.example.com` | `out app1-api CloudFrontDistributionOutput` |
+| `auth1.example.com` | 1-2 で取得した、Cognito の CloudFront のドメイン |
+
+### 1-9. 更新 (2 回目以降のデプロイ)
+
+API と BFF は、新しい ZIP を `put-object` で上げ、**変えるパラメータだけ** を指定してスタックを更新する。
+
+```bash
+# API。2 回目以降
+API_VERSION=$(aws s3api put-object --bucket "${CODE_BUCKET}" \
+  --key app/api1.zip --body ../api1.zip --query VersionId --output text)
+aws cloudformation deploy \
+  --template-file 3-lambda-webfuction-api.yml \
+  --stack-name app1-api \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides \
+    CodeObjectVersion=${API_VERSION}
+
+# BFF。2 回目以降。CognitoClientSecret と SessionSecret は指定しない (前回の値が使われる)
+BFF_VERSION=$(aws s3api put-object --bucket "${CODE_BUCKET}" \
+  --key app/bff1.zip --body bff1.zip --query VersionId --output text)
+aws cloudformation deploy \
+  --template-file 4-lambda-webfuction-bff.yml \
+  --stack-name app1-bff \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides \
+    CodeObjectVersion=${BFF_VERSION}
+```
+
+- `aws cloudformation deploy` は、既存のスタックを更新するとき、`--parameter-overrides` に書かなかったパラメータに **前回の値** を使う (テンプレートの既定値には戻らない)。そのため、変えないパラメータは書かなくてよい。
+- 初回のコマンド (1-6) をコピーして使う場合は、必ず `SessionSecret` と `CognitoClientSecret` の行を消す。コンソールから更新する場合は、この 2 つで「既存の値を使用」を選ぶ。
+- 鍵を意図的に変える (ローテーションする) ときだけ、`SessionSecret=$(openssl rand -hex 32)` を付けて更新する。全ユーザーが再ログインになるので、利用者に周知してから行う。
+- Revision は不変なので、`CodeObjectVersion` を変えないと新しいコードは反映されない。
+- **Cognito のクライアントが作り直された場合** (`GenerateSecret` の変更など): クライアント ID とシークレットが変わるため、`CognitoClientId` を API と BFF の両方に、`CognitoClientSecret` を BFF に、新しい値で明示的に渡して更新する。この場合も、既存のトークンとセッションは使えなくなる。
+
+### 1-10. 独自ドメインを使わない場合
+
+各 CloudFront のドメイン (`xxxx.cloudfront.net`) はスタックの作成後に決まるため、2 段階で作成する。
+
+1. 1-2 から 1-8 を、`CognitoCustomDomain=`、`AcmCertificateArn=`、`DistributionCNAME=` を空にして実行する。BFF の `BffOrigin`、`SpaOrigin`、`ApiBaseUrl` も空にする。
+2. 3、4、5 の Output から、各 CloudFront のドメインを確認する。
+3. Cognito (1) を、`CognitoCallbackURLs=https://<BFF のドメイン>/auth/callback`、`CognitoLogoutURLs=https://<SPA のドメイン>` で更新する。
+4. BFF (4) を、`BffOrigin`、`SpaOrigin`、`ApiBaseUrl` に `https://<各ドメイン>` を指定して更新する (`SessionSecret` と `CognitoClientSecret` は指定しない)。
 
 ---
 
@@ -145,7 +359,7 @@ aws cloudfront create-invalidation --distribution-id "${DIST_ID}" --paths "/inde
 | コードバケット名 | 0 の Output `BucketName` | 3 と 4 のパラメータ `CodeBucket`。 |
 
 - クライアント ID は Export しない。`GenerateSecret` の変更などでクライアントが作り直されると、Export の値を更新できず、1 のスタック更新が失敗するため。
-- Export されている値を参照するスタックがある間は、提供元のスタックを削除できない。削除は番号の逆順で行う (1 章)。
+- Export されている値を参照するスタックがある間は、提供元のスタックを削除できない。削除は番号の逆順で行う (5 章)。
 - クライアントシークレットの取得:
   ```bash
   aws cognito-idp describe-user-pool-client --user-pool-id <UserPoolId> --client-id <ClientId> \
@@ -215,3 +429,68 @@ export function listenAddress() {
 - Web Function は 1 実行環境で最大 64 リクエスト (既定) が並行して動く。DB の接続プールの最大数は、並行数とクラスタの接続数の上限を見て決める。`MaxConcurrencyPerEnvironment` を下げて、接続数を絞ることもできる。
 - DSQL は IAM 認証トークンを使う (有効期間が短い)。トークンは接続のたびに生成し、長時間のプールには注意する。
 - `DSQLSwitchRoleAccount` は、そのアカウント全体に `AssumeRole` を許可する。本番では、`aws:MultiFactorAuthPresent` の条件 (コメントアウト済み) を有効にするか、信頼先をロール単位に絞る。
+
+---
+
+## 5. スタックの削除手順 (DeletionPolicy: Delete のバケットを空にする)
+
+次のバケットは `DeletionPolicy: Delete` (または未指定で Delete 扱い) で、**中身が残っているとスタックの削除が `DELETE_FAILED` になる**。
+SPA 用バケットとコードバケットはバージョニングが有効なので、`aws s3 rm --recursive` だけでは旧バージョンと削除マーカーが残る。バージョンも含めて空にする (以下の `empty_bucket` は、バージョニング無効のログバケットにもそのまま使える)。
+
+| スタック | バケット (既定名) |
+|---|---|
+| 5-s3-spa | `bucket-app1-<AccountId>` / `bucket-app1-<AccountId>-logs` |
+| 4-lambda-webfuction-bff | `bucket-logs-bff1-<AccountId>` |
+| 3-lambda-webfuction-api | `bucket-logs-api1-<AccountId>` |
+| 0-s3-codebucket | `bucket-code-<AccountId>` |
+
+> **注意**: 以下は元に戻せない。バケット名を必ず確認してから実行する。
+> コードバケットは、Web Function の Revision が参照するオブジェクトバージョンを削除するため、
+> 先に 3 と 4 のスタックを削除してから空にする。
+
+### 5-1. バケットを空にする関数
+
+`jq` が必要。
+
+```bash
+empty_bucket() {
+  local bucket="$1"
+  echo "emptying s3://${bucket} (all versions and delete markers)"
+  while : ; do
+    local out
+    out=$(aws s3api list-object-versions --bucket "$bucket" --max-items 1000 --output json \
+      --query '{Objects: [Versions, DeleteMarkers][][].{Key: Key, VersionId: VersionId}}')
+    if [ "$(echo "$out" | jq '(.Objects // []) | length')" = "0" ]; then
+      break
+    fi
+    aws s3api delete-objects --bucket "$bucket" --delete "$out" > /dev/null
+  done
+}
+```
+
+### 5-2. 削除の流れ (例: SPA)
+
+```bash
+export AWS_DEFAULT_REGION=ap-northeast-1   # スタックを作成したリージョン
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
+# 1. バケットを空にする (SPA 本体とログ)
+empty_bucket "bucket-app1-${ACCOUNT_ID}"
+empty_bucket "bucket-app1-${ACCOUNT_ID}-logs"
+
+# 2. スタックを削除する
+aws cloudformation delete-stack --stack-name app1-spa
+aws cloudformation wait stack-delete-complete --stack-name app1-spa
+```
+
+- 手順 2 が `DELETE_FAILED` になった場合は、削除の間に CloudFront / S3 のログが書き込まれた可能性が高い。
+  もう一度 `empty_bucket` を実行してから、`delete-stack` を再実行する。
+- 4 (BFF) と 3 (API) は `bucket-logs-<AppName>-<AccountId>` を、0 は `bucket-code-<AccountId>` を同じ手順で空にする。
+
+### 5-3. 削除順
+
+1. `5-s3-spa` (SPA)
+2. `4-lambda-webfuction-bff` (BFF)
+3. `3-lambda-webfuction-api` (API)
+4. `2-dsql` / `1-cognito-userpool` (他のスタックから参照されなくなってから)
+5. `0-s3-codebucket` (コードバケット。最後)
