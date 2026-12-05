@@ -5,11 +5,13 @@ Parameters:
   CognitoCallbackURLs:
     Type: CommaDelimitedList
     Description: 認証後のコールバック URL (カンマ区切りで複数指定可能)
-    Default: "http://localhost:3000/auth/callback,https://bff1.example.com/auth/callback"
+    # ローカル開発で使う場合だけ、http://localhost:3000/auth/callback をカンマ区切りで追加する (README 1-2)
+    Default: "https://bff1.example.com/auth/callback"
   CognitoLogoutURLs:
     Type: CommaDelimitedList
     Description: ログアウト後のリダイレクト URL (カンマ区切りで複数指定可能)
-    Default: "http://localhost:3000,https://app1.example.com"
+    # ローカル開発で使う場合だけ、http://localhost:3000 をカンマ区切りで追加する (README 1-2)
+    Default: "https://app1.example.com"
   CognitoCustomDomain:
     Type: String
     Description: Cognito 用カスタムドメイン (空の場合は、Cognito 既定ドメインにプレフィックスを追加して使用)
@@ -36,6 +38,12 @@ Parameters:
     Description: SES 使用時の 返信先メールアドレス (例 support@example.com)
     Default: ""
 
+  CognitoDeletionProtection:
+    Type: String
+    Description: ユーザープールの削除保護 (ACTIVE の間は、ユーザープールとスタックを削除できない。検証用の既定は INACTIVE)
+    AllowedValues: [ACTIVE, INACTIVE]
+    Default: INACTIVE
+
 Conditions:
   HasCognitoCustomDomain: !Not [!Equals [!Ref CognitoCustomDomain, ""]]
   HasSes: !Not [!Equals [!Ref SesSourceArn, ""]]
@@ -49,7 +57,8 @@ Resources:
     Properties:
       UserPoolName: !Sub "${AWS::StackName}-user-pool"
       # 削除保護
-      DeletionProtection: INACTIVE    # ACTIVE | INACTIVE
+      # パラメータ CognitoDeletionProtection。本番環境では ACTIVE 推奨 (スタックを削除すると全ユーザーが消えるため)
+      DeletionProtection: !Ref CognitoDeletionProtection
       ## サインイン設定（メールアドレスでログイン）
       #UsernameAttributes:
       #  - email

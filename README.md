@@ -37,7 +37,8 @@ SPA / スマホアプリ + BFF + API + Cognito + Aurora DSQL の、完全サー�
 
 - BFF は Cognito のクライアントシークレットを持つ機密クライアントで、トークンをサーバ側で扱い、ブラウザには暗号化した Session Cookie だけを渡す。BFF は DB と通信しない。
 - API は `Authorization: Bearer <アクセストークン>` を Cognito の JWKS で検証し、DSQL に接続する。
-- Web Function のエンドポイントは `IamAuth` で、CloudFront (OAC) 経由のアクセスだけを許可する。
+- Web Function のエンドポイントは `IamAuth` で、SigV4 署名のないリクエストは 403 になる。CloudFront (OAC) が署名して転送するので、利用者は CloudFront 経由でアクセスする。
+  - ただし、エンドポイントのドメインはインターネットから到達でき、**ポリシーで許可された IAM ユーザーやロールの署名付きリクエストは、CloudFront を経由せずに受け付ける**。強い権限 (`lambda:*` など) を持つ人は直接呼び出せ、CloudFront の WAF も通らない点に注意する。
 
 ---
 
@@ -100,7 +101,8 @@ aws cloudformation deploy \
     CognitoLogoutURLs=https://app1.example.com
 ```
 
-- **コールバック URL とログアウト URL は必ず指定する。** 既定値には `http://localhost:3000` が含まれる。ローカル開発でも使う検証環境だけ、`CognitoCallbackURLs=http://localhost:3000/auth/callback,https://bff1.example.com/auth/callback` のようにカンマ区切りで追加する。
+- **コールバック URL とログアウト URL は、自分のドメインで必ず指定する。** 既定値は `https://bff1.example.com/auth/callback` と `https://app1.example.com` (サンプル)。ローカル開発でも使う検証環境だけ、`CognitoCallbackURLs=http://localhost:3000/auth/callback,https://bff1.example.com/auth/callback` のようにカンマ区切りで追加する。本番では localhost を入れない。
+- `CognitoDeletionProtection` (既定 `INACTIVE`) を `ACTIVE` にすると、ユーザープールとスタックを削除できなくなる。スタックを削除すると全ユーザーが消えるため、本番では `ACTIVE` を推奨。
 - カスタムドメインを使うには、親ドメイン (`example.com`) に A レコードが必要 (4-4)。
 - カスタムドメインを使わない場合は、`CognitoCustomDomain=` を空にし、`CognitoDomainPrefix` に、リージョン内で一意なプレフィックスを指定する (`<prefix>.auth.ap-northeast-1.amazoncognito.com` になる)。
 - SES でメールを送る場合は、`SesSourceArn`、`SesFromAddress`、`SesReplyToAddress` を指定する。
@@ -134,6 +136,7 @@ aws cloudformation deploy \
 | `DSQLConnectAdminRoleMaxSessionDuration` | `3600` | `DSQLConnectAdminRole` (admin で接続) の最大セッション時間 (秒)。範囲は 3600〜43200 (1〜12 時間)。 |
 | `DSQLConnectRoleMaxSessionDuration` | `3600` | `DSQLConnectRole` (一般ユーザーで接続。動作確認用) の最大セッション時間 (秒)。範囲は 3600〜43200。 |
 | `DSQLSwitchRoleAccount` | (空) | 上の 2 つのロールを AssumeRole できるアカウント ID。空ならこのアカウント。**アカウント内で `sts:AssumeRole` を許可された全員が使える**ので、本番では信頼先を絞る。 |
+| `DSQLDeletionProtection` | `false` | クラスタの削除保護。`true` の間は、クラスタとスタックを削除できない (データの誤削除を防ぐ)。本番では `true` を推奨。 |
 
 - IAM Identity Center (SSO) でログインした人や、別のロールから AssumeRole する場合 (ロールの連鎖) は、セッション時間の設定に関わらず **最大 1 時間** になる。最大値が効くのは、IAM ユーザーの認証情報から直接 AssumeRole する場合だけ。
 - 1 時間を超えて使う場合は、AssumeRole のときに `--duration-seconds` で指定する (パラメータの値以下)。
@@ -197,6 +200,8 @@ aws cloudformation deploy \
 - `DSQLClusterUser` は、1-7 で作る DB ロール名と一致させる。
 - 実行環境数とリクエストレートの上限は、`EndpointMaxEnvironments` (既定 `10`。2〜10000、`0` = 上限なし、`1` は不可) と `EndpointRateLimit` (既定 `-1` = 上限なし。100〜1000 は 100 刻み、2000〜10000 は 1000 刻み、`0` = 全リクエスト拒否) で変えられる。同時に処理できるリクエスト数の上限は `EndpointMaxEnvironments × MaxConcurrencyPerEnvironment` で、DSQL の接続数の上限にもなる。BFF (4) も同じパラメータを持つ。
 - ZIP を置く前にこのスタックを作ると、Revision の作成が失敗する。
+- Web Function のログは、このスタックが作るロググループ `/aws/lambda/web/WebFunction-<AppName>` と、その `.local` に出力される。BFF (4) も同じ。保持期間はパラメータ `LogRetentionInDays` (既定 `30` 日) で変えられる。スタックを削除すると、ログも削除される。
+  - **このテンプレートの変更前に作ったスタック** を更新する場合、Lambda が自動で作った同じ名前のロググループがあるため、作成が `already exists` で失敗する。先に `aws logs delete-log-group --log-group-name /aws/lambda/web/WebFunction-<AppName>` (と `.local` を付けた名前) で削除してから更新する (それまでのログは消える)。
 
 ### 1-6. BFF のビルドと配置、BFF (4)
 
@@ -486,6 +491,7 @@ SPA 用バケットとコードバケットはバージョニングが有効な�
 | 0-s3-codebucket | `bucket-code-<AccountId>-<Region>` (他のプロジェクトと共用している場合は削除しない) |
 
 > **注意**: 以下は元に戻せない。バケット名を必ず確認してから実行する。
+> 削除保護 (`DSQLDeletionProtection=true` や `CognitoDeletionProtection=ACTIVE`) を有効にしている場合は、先にそのパラメータを無効にしてスタックを更新してから削除する。
 > コードバケットは、Web Function の Revision が参照するオブジェクトバージョンを削除するため、
 > 先に 3 と 4 のスタックを削除してから空にする。
 
