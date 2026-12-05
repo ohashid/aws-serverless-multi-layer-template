@@ -159,6 +159,7 @@ aws cloudformation deploy \
 
 - `AppName` は、関数名、IAM ロール名、ログバケット名に使う。**小文字・数字・ハイフンのみ** (バケット名の制約)。
 - `DSQLClusterUser` は、1-7 で作る DB ロール名と一致させる。
+- 実行環境数とリクエストレートの上限は、`EndpointMaxEnvironments` (既定 `10`。2〜10000、`0` = 上限なし、`1` は不可) と `EndpointRateLimit` (既定 `-1` = 上限なし。100〜1000 は 100 刻み、2000〜10000 は 1000 刻み、`0` = 全リクエスト拒否) で変えられる。同時に処理できるリクエスト数の上限は `EndpointMaxEnvironments × MaxConcurrencyPerEnvironment` で、DSQL の接続数の上限にもなる。BFF (4) も同じパラメータを持つ。
 - ZIP を置く前にこのスタックを作ると、Revision の作成が失敗する。
 
 ### 1-6. BFF のビルドと配置、BFF (4)
