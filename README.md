@@ -388,15 +388,19 @@ export function listenAddress() {
 ```
 
 - **Express (API)**: `const { host, port } = listenAddress(); app.listen(port, host);`
-- **Next.js (BFF)**: standalone 出力 (`output: "standalone"`) の `server.js` は `PORT` と `HOSTNAME` を読む。ZIP のルートに `index.js` を置き、設定してから起動する。
+  - 上の `listen-address.js` は ESM (`export`) で書いている。API のプロジェクトが CommonJS の場合は、`export function` を `function` にし、末尾に `module.exports = { listenAddress };` を付ける。
+- **Next.js (BFF)**: standalone 出力 (`output: "standalone"`) の `server.js` は `PORT` と `HOSTNAME` を読む。ZIP のルートに、次の `index.js` (1-6 の `deploy/index.js`) を置き、設定してから `server.js` を起動する。
   ```js
-  // index.js (package.json に "type": "module" が必要)
-  import { listenAddress } from "./listen-address.js";
-  const { host, port } = listenAddress();
-  process.env.HOSTNAME = host;
-  process.env.PORT = String(port);
-  await import("./server.js");
+  // index.js (CommonJS。package.json に "type": "module" を付けない)
+  const raw = process.env.AWS_LAMBDA_HTTP_ENDPOINT ?? "127.0.0.1:3000"; // ローカル開発の既定値
+  const { hostname, port } = new URL(raw.includes("://") ? raw : `http://${raw}`);
+  process.env.HOSTNAME = hostname;
+  process.env.PORT = port;
+  require("./server.js");
   ```
+  - **CommonJS で書き、BFF の `package.json` に `"type": "module"` を付けない。** standalone 出力の `server.js` は CommonJS (`require`) で生成され、`package.json` も `.next/standalone/` にそのままコピーされる。`"type": "module"` があると、`server.js` が ESM として読まれて `require is not defined in ES module scope` で起動に失敗する。
+  - `listen-address.js` を `import` しない。1-6 の手順では `.next/standalone/` と `index.js` だけを ZIP に入れるため、`listen-address.js` は ZIP に含まれず、`ERR_MODULE_NOT_FOUND` になる。
+  - 動作確認 (Next.js 16.5.0, Node.js 26): `AWS_LAMBDA_HTTP_ENDPOINT` が `127.0.0.1:<port>` と `http://127.0.0.1:<port>` のどちらでも起動し、200 を返すことを確認済み。Web Function の実環境では未確認。
 - ファイルへの書き込みは `/tmp` のみ可能と想定する (Lambda と同様)。Next.js の画像最適化や ISR のキャッシュを使う場合は、出力先を `/tmp` にするか、機能を無効化する (`images.unoptimized: true`)。
 
 ### 4-2. セッション Cookie の大きさ (BFF)
